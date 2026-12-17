@@ -1,8 +1,8 @@
 from .baselines import (
     DANNModel,
     DataBasedLLM,
-    FEDformer,
     FeatureBasedLLM,
+    FEDformer,
     extract_class_names,
     extract_sampling_rate,
 )

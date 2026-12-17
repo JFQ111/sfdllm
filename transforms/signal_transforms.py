@@ -1,6 +1,6 @@
 import numpy as np
-from scipy import signal
 import pywt
+from scipy import signal
 from scipy.ndimage import zoom
 
 
@@ -34,7 +34,7 @@ class SignalTransforms:
 
     @staticmethod
     def recurrence_plot(signal_window, eps=0.1, target_size=(32, 32)):
-        N = len(signal_window)
+        len(signal_window)
         rp = (np.abs(signal_window[:, None] - signal_window[None, :]) < eps).astype(float)
         return SignalTransforms._resize(rp, target_size)
 

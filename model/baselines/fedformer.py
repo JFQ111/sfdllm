@@ -42,7 +42,7 @@ class FourierBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, L, D]
         batch_size, seq_len, _ = x.shape
-        x_ft = torch.fft.rfft(x, dim=1)
+        x_ft = torch.fft.rfft(x.float(), dim=1)
         modes = min(self.modes, x_ft.size(1))
         out_ft = torch.zeros_like(x_ft)
         if modes > 0:

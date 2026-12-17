@@ -1,14 +1,25 @@
+from math import sqrt
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from math import sqrt
+from peft import LoraConfig, TaskType, get_peft_model
 from transformers import (
-    AutoModelForCausalLM, AutoTokenizer,
-    BertModel, BertTokenizer, BertConfig,
-    LlamaConfig, LlamaModel, LlamaTokenizer,
-    GPT2Config, GPT2Model, GPT2Tokenizer,
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    BertConfig,
+    BertModel,
+    BertTokenizer,
+    GPT2Config,
+    GPT2Model,
+    GPT2Tokenizer,
+    LlamaConfig,
+    LlamaModel,
+    LlamaTokenizer,
 )
-from peft import LoraConfig, get_peft_model, TaskType
+
+from .prompt import prompts
 
 
 class Normalize(nn.Module):
@@ -67,90 +78,11 @@ class ReprogrammingLayer(nn.Module):
         return torch.einsum("bhls,she->blhe", A, value)
 
 
-def _compute_lags(x, top_k=5):
-    q_fft = torch.fft.rfft(x.float(), dim=-1)
-    corr = torch.fft.irfft(q_fft * torch.conj(q_fft), dim=-1)
-    _, lags = torch.topk(corr, k=top_k, dim=-1)
-    return lags
-
-
-def _round_val(val, decimals=4):
-    return round(float(val), decimals)
-
-
-def _compute_tf_features(signal: torch.Tensor, sampling_rate: int) -> dict:
-    if signal.dim() != 1:
-        signal = signal.reshape(-1)
-    sr = max(1, int(sampling_rate))
-    sig = signal.detach().to(dtype=torch.float64)
-
-    mean_val = torch.mean(sig)
-    centered = sig - mean_val
-    std_val = torch.std(sig, unbiased=False)
-    rms = torch.sqrt(torch.mean(centered ** 2))
-    abs_mean = torch.mean(torch.abs(centered))
-    peak = torch.max(torch.abs(centered))
-    ptp = torch.max(sig) - torch.min(sig)
-    crest = peak / (rms + 1e-12)
-    impulse = peak / (abs_mean + 1e-12)
-    var = torch.var(sig, unbiased=False) + 1e-12
-    std_safe = torch.sqrt(var)
-    skewness = torch.mean((centered / std_safe) ** 3)
-    kurt = torch.mean(centered ** 4) / (var ** 2)
-
-    n = sig.numel()
-    window = torch.hann_window(n, device=sig.device, dtype=sig.dtype)
-    spectrum = torch.abs(torch.fft.rfft(centered * window))
-    freq_count = spectrum.numel()
-    freqs = torch.arange(freq_count, device=sig.device, dtype=sig.dtype) * (sr / n)
-    energy = torch.sum(spectrum ** 2)
-
-    if torch.all(spectrum == 0):
-        dominant_freq = spectral_centroid = bandwidth = torch.tensor(0.0, device=sig.device, dtype=sig.dtype)
-    else:
-        spec_sum = torch.sum(spectrum) + 1e-12
-        dominant_freq = freqs[torch.argmax(spectrum)]
-        spectral_centroid = torch.sum(freqs * spectrum) / spec_sum
-        bandwidth = torch.sqrt(torch.sum(((freqs - spectral_centroid) ** 2) * spectrum) / spec_sum)
-
-    nyquist = sr / 2.0
-    band_defs = [
-        ("low_energy", 0.0, nyquist / 3.0),
-        ("mid_energy", nyquist / 3.0, 2 * nyquist / 3.0),
-        ("high_energy", 2 * nyquist / 3.0, nyquist),
-    ]
-    band_energy = {}
-    for name, lo, hi in band_defs:
-        mask = (freqs >= lo) & (freqs < hi)
-        band_energy[name] = (torch.sum(spectrum[mask] ** 2) / (energy + 1e-12))
-
-    top_k = min(3, spectrum.numel())
-    peak_indices = torch.topk(spectrum, k=top_k, largest=True).indices
-    top_peaks = freqs[peak_indices] if top_k > 0 else torch.zeros(0, device=sig.device, dtype=sig.dtype)
-
-    raw = {
-        "mean": mean_val, "std": std_val, "rms": rms, "peak_to_peak": ptp,
-        "abs_mean": abs_mean, "crest_factor": crest, "impulse_factor": impulse,
-        "skewness": skewness, "kurtosis": kurt,
-        "dominant_freq_hz": dominant_freq, "spectral_centroid_hz": spectral_centroid,
-        "spectral_bandwidth_hz": bandwidth, "energy": energy,
-        "top3_peak_freq_hz": top_peaks,
-    }
-    raw.update(band_energy)
-
-    result = {}
-    for k, v in raw.items():
-        if isinstance(v, torch.Tensor):
-            result[k] = [_round_val(x) for x in v.tolist()] if v.numel() > 1 else _round_val(v.item())
-        else:
-            result[k] = _round_val(v)
-    return result
-
-
 class SFDLLMBackbone(nn.Module):
     def __init__(self, configs):
         super().__init__()
         self.configs = configs
+        self.variant = getattr(configs, "variant", "full")
         self.patch_len = configs.patch_len
         self.stride = configs.p_stride
         self.sampling_rate = max(1, int(getattr(configs, "sampling_rate", 1)))
@@ -159,7 +91,9 @@ class SFDLLMBackbone(nn.Module):
         self.projection_dim = 256
 
         self.model_type = self._infer_model_type(configs)
-        base_model, tokenizer, lora_target, lora_task = self._load_backbone(self.model_type, configs)
+        base_model, tokenizer, lora_target, lora_task = self._load_backbone(
+            self.model_type, configs
+        )
         self.tokenizer = tokenizer
         self.d_llm = self._infer_hidden_size(base_model.config)
 
@@ -176,12 +110,30 @@ class SFDLLMBackbone(nn.Module):
             lora_dropout=0.1,
             target_modules=lora_target,
         )
-        self.model = get_peft_model(base_model, peft_config)
+        self.model = (
+            base_model if self.variant == "no_lora" else get_peft_model(base_model, peft_config)
+        )
+        if self.variant == "random_embeddings":
+            with torch.no_grad():
+                self.model.get_input_embeddings().weight.normal_(
+                    0, base_model.config.initializer_range
+                )
+        if self.variant == "lightweight":
+            self.model.requires_grad_(False)
+            layer = nn.TransformerEncoderLayer(
+                self.d_llm, configs.n_heads, 2 * self.d_llm, batch_first=True
+            )
+            self.encoder = nn.TransformerEncoder(layer, num_layers=2, enable_nested_tensor=False)
+            self.position = nn.Parameter(torch.randn(1, self.num_patch, self.d_llm) * 0.02)
 
         self.word_embedding = self.model.get_input_embeddings().weight
         self.mapping = nn.Linear(self.word_embedding.shape[0], configs.num_mapping)
-        self.patch_embedding = PatchEmbedding(configs.d_model, configs.patch_len, configs.p_stride, configs.dropout)
-        self.reprogramming = ReprogrammingLayer(configs.d_model, configs.n_heads, configs.d_keys, self.d_llm)
+        self.patch_embedding = PatchEmbedding(
+            self.d_llm, configs.patch_len, configs.p_stride, configs.dropout
+        )
+        self.reprogramming = ReprogrammingLayer(
+            self.d_llm, configs.n_heads, configs.d_keys, self.d_llm
+        )
 
         self.dim_reduction = nn.Conv1d(self.d_llm, configs.redimension, 1)
         self.feature_projection = nn.Sequential(
@@ -219,14 +171,33 @@ class SFDLLMBackbone(nn.Module):
             cfg = LlamaConfig.from_pretrained(configs.model_path)
             cfg.num_hidden_layers = configs.llm_layers
             cfg.output_hidden_states = True
-            model = LlamaModel.from_pretrained(configs.model_path, config=cfg, attn_implementation="eager")
+            model = LlamaModel.from_pretrained(
+                configs.model_path, config=cfg, attn_implementation="eager"
+            )
             tokenizer = LlamaTokenizer.from_pretrained(configs.model_path)
             tokenizer.padding_side = "left"
-            return model, tokenizer, ["q_proj", "k_proj", "v_proj", "o_proj"], TaskType.FEATURE_EXTRACTION
-        elif model_type == "qwen":
-            model = AutoModelForCausalLM.from_pretrained(
-                configs.model_path, device_map="auto", torch_dtype=torch.float32, output_hidden_states=True
+            return (
+                model,
+                tokenizer,
+                ["q_proj", "k_proj", "v_proj", "o_proj"],
+                TaskType.FEATURE_EXTRACTION,
             )
+        elif model_type == "qwen":
+            cfg = AutoConfig.from_pretrained(configs.model_path)
+            cfg.use_cache = False
+            if self.variant == "random_backbone":
+                model = AutoModelForCausalLM.from_config(cfg)
+            else:
+                dtype = (
+                    torch.bfloat16
+                    if getattr(configs, "use_amp", False)
+                    and torch.cuda.is_available()
+                    and torch.cuda.is_bf16_supported()
+                    else torch.float32
+                )
+                model = AutoModelForCausalLM.from_pretrained(
+                    configs.model_path, config=cfg, dtype=dtype
+                )
             tokenizer = AutoTokenizer.from_pretrained(configs.model_path)
             tokenizer.padding_side = "left"
             return model, tokenizer, ["q_proj", "k_proj", "v_proj", "o_proj"], TaskType.CAUSAL_LM
@@ -240,80 +211,59 @@ class SFDLLMBackbone(nn.Module):
         else:
             raise ValueError(f"Unknown model type: {model_type}")
 
-    def _unwrap_base(self):
-        if hasattr(self.model, "base_model"):
-            base = self.model.base_model
-            return base.model if hasattr(base, "model") else base
-        return getattr(self.model, "model", self.model)
+    def hidden(self, **inputs):
+        # Skip the vocabulary logits. The injected attention adapters remain active.
+        model = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        if self.model_type == "qwen":
+            model = model.model
+        return model(**inputs, return_dict=True).last_hidden_state
 
     def get_text_embedding(self, text_list):
-        device = self.model.device
-        tokens = self.tokenizer(
-            text_list, return_tensors="pt", padding=True, truncation=True, max_length=128
-        ).to(device)
-        backbone = self._unwrap_base()
-        with torch.no_grad():
-            outputs = backbone(**tokens, output_hidden_states=True)
-        if "bert" in self.configs.model_name.lower():
-            feature = outputs.last_hidden_state[:, 0, :]
-        else:
-            feature = outputs.hidden_states[-1][:, -1, :]
-        return self.text_projection(feature)
-
-    def encode_signal(self, x):
-        B, L = x.shape
-        x_norm = self.normalize(x, "norm")
-
-        min_vals = torch.min(x_norm, dim=1)[0]
-        max_vals = torch.max(x_norm, dim=1)[0]
-        medians = torch.median(x_norm, dim=1).values
-        lags = _compute_lags(x_norm)
-        trends = x_norm.diff(dim=1).sum(dim=1)
-
-        prompts = []
-        for b in range(B):
-            tf = _compute_tf_features(x_norm[b], self.sampling_rate)
-            prompt = (
-                f"<|start_prompt|>Dataset: {self.configs.desc}. "
-                f"Task: Bearing fault diagnosis from vibration signals. "
-                f"Statistics: min {_round_val(min_vals[b])}, max {_round_val(max_vals[b])}, "
-                f"median {_round_val(medians[b])}, rms {tf['rms']}, p2p {tf['peak_to_peak']}, "
-                f"abs_mean {tf['abs_mean']}, crest {tf['crest_factor']}, impulse {tf['impulse_factor']}, "
-                f"skewness {tf['skewness']}, kurtosis {tf['kurtosis']}, "
-                f"dominant_freq {tf['dominant_freq_hz']}Hz, centroid {tf['spectral_centroid_hz']}Hz, "
-                f"bandwidth {tf['spectral_bandwidth_hz']}Hz, "
-                f"band_energy L/M/H {tf['low_energy']}/{tf['mid_energy']}/{tf['high_energy']}, "
-                f"top3_peaks {tf['top3_peak_freq_hz']}Hz, "
-                f"trend {'up' if trends[b] > 0 else 'down'}, top_lags {lags[b].tolist()}<|<end_prompt>|>"
-            )
-            prompts.append(prompt)
-
-        prompt_tokens = self.tokenizer(
-            prompts, return_tensors="pt", padding=True, truncation=True, max_length=512
-        ).to(x.device)
-        prompt_emb = self.model.get_input_embeddings()(prompt_tokens.input_ids)
-        prompt_mask = prompt_tokens.attention_mask
-
-        source_emb = self.mapping(self.word_embedding.permute(1, 0)).permute(1, 0)
-        x_enc = self.patch_embedding(x_norm)
-        x_enc = self.reprogramming(x_enc, source_emb, source_emb)
-
-        llm_in = torch.cat([prompt_emb, x_enc], dim=1)
-        llm_mask = torch.cat(
-            [prompt_mask, torch.ones((B, x_enc.shape[1]), device=x.device, dtype=prompt_mask.dtype)],
-            dim=1,
+        tokens = self.tokenizer(text_list, return_tensors="pt", padding=True, truncation=False).to(
+            self.word_embedding.device
         )
+        with torch.no_grad():
+            out = self.hidden(**tokens)
+            positions = torch.arange(out.size(1), device=out.device) * tokens.attention_mask
+            feature = out[torch.arange(len(text_list), device=out.device), positions.amax(1)]
+        return self.text_projection(feature.to(self.text_projection.weight.dtype))
 
-        if "bert" in self.configs.model_name.lower():
-            llm_out = self.model(inputs_embeds=llm_in, attention_mask=llm_mask).last_hidden_state
+    def signal_states(self, x, sampling_rates=None, num_classes=4):
+        if x.ndim != 2 or x.shape[1] != self.configs.seq_len:
+            raise ValueError("Expected one vibration channel with seq_len samples")
+        x_norm = self.normalize(x, "norm")
+        patches = self.patch_embedding(x_norm)
+        word_matrix = self.word_embedding.T
+        if not torch.is_autocast_enabled():
+            word_matrix = word_matrix.to(self.mapping.weight.dtype)
+        source_emb = self.mapping(word_matrix).T
+        inputs = self.reprogramming(patches, source_emb, source_emb)
+        if self.variant == "lightweight":
+            inputs = inputs + self.position
+        mask = torch.ones(inputs.shape[:2], device=x.device, dtype=torch.long)
+        if self.variant != "no_prompt":
+            rates = self.sampling_rate if sampling_rates is None else sampling_rates
+            tokens = self.tokenizer(
+                prompts(x, rates, num_classes), return_tensors="pt", padding=True, truncation=False
+            ).to(x.device)
+            prompt_emb = self.model.get_input_embeddings()(tokens.input_ids)
+            inputs = torch.cat([prompt_emb, inputs], dim=1)
+            mask = torch.cat([tokens.attention_mask, mask], dim=1)
+        if self.variant == "lightweight":
+            states = self.encoder(inputs.float(), src_key_padding_mask=~mask.bool())
         else:
-            llm_out = self.model(
-                inputs_embeds=llm_in, attention_mask=llm_mask, output_hidden_states=True
-            ).hidden_states[-1]
+            states = self.hidden(
+                inputs_embeds=inputs.to(self.word_embedding.dtype), attention_mask=mask
+            )
+        return states[:, -self.num_patch :, :].float(), x_norm
 
-        llm_out_patch = llm_out[:, -self.num_patch:, :]
-
-        feat_reduced = self.dim_reduction(llm_out_patch.permute(0, 2, 1).contiguous()).permute(0, 2, 1).contiguous()
+    def encode_signal(self, x, sampling_rates=None, num_classes=4):
+        llm_out_patch, x_norm = self.signal_states(x, sampling_rates, num_classes)
+        feat_reduced = (
+            self.dim_reduction(llm_out_patch.permute(0, 2, 1).contiguous())
+            .permute(0, 2, 1)
+            .contiguous()
+        )
         signal_emb = self.feature_projection(feat_reduced)
         rec_patches = self.reconstruction_head(llm_out_patch)
 
@@ -324,37 +274,46 @@ class SemanticFaultAligner(nn.Module):
     def __init__(self, configs):
         super().__init__()
         self.backbone = SFDLLMBackbone(configs)
-        self.temperature = nn.Parameter(torch.ones([]) * 0.07)
-        self.lambda_rec = 0.1
+        self.register_buffer(
+            "temperature", torch.tensor(float(getattr(configs, "temperature", 0.07)))
+        )
+        self.lambda_rec = getattr(configs, "lambda_rec", 0.1)
+        if self.temperature <= 0 or self.lambda_rec < 0:
+            raise ValueError("Invalid temperature or loss weight")
+        self.variant = self.backbone.variant
+        if self.variant == "learnable":
+            self.prototypes = nn.Parameter(torch.randn(configs.num_classes, 256) * 0.02)
+        if self.variant == "no_semantic":
+            self.classifier = nn.Linear(256, configs.num_classes)
 
     def _patchify(self, x, patch_len, stride):
         return x.unsqueeze(1).unfold(dimension=-1, size=patch_len, step=stride).squeeze(1)
 
-    def forward(self, x, text_descriptions, labels=None):
-        signal_emb, rec_patches, x_norm = self.backbone.encode_signal(x)
-        signal_emb = F.normalize(signal_emb, p=2, dim=1)
+    def scores(self, signal_emb, descriptions):
+        if self.variant == "no_semantic":
+            return self.classifier(signal_emb)[:, : len(descriptions)]
+        text = (
+            self.prototypes[: len(descriptions)]
+            if self.variant == "learnable"
+            else self.backbone.get_text_embedding(descriptions)
+        )
+        return F.normalize(signal_emb, dim=1) @ F.normalize(text, dim=1).T / self.temperature
 
-        text_emb = self.backbone.get_text_embedding(text_descriptions)
-        text_emb = F.normalize(text_emb, p=2, dim=1)
+    def forward(self, x, text_descriptions, labels=None, sampling_rates=None):
+        signal, rec, x_norm = self.backbone.encode_signal(x, sampling_rates, len(text_descriptions))
+        logits = self.scores(signal, text_descriptions)
+        ce = F.cross_entropy(logits, labels) if labels is not None else logits.new_zeros(())
+        target = self._patchify(x_norm, self.backbone.patch_len, self.backbone.stride)
+        if target.shape != rec.shape:
+            raise ValueError("Patch alignment mismatch")
+        mse = F.mse_loss(rec, target)
+        return ce + self.lambda_rec * mse if self.lambda_rec else ce, logits, mse
 
-        logits = torch.matmul(signal_emb, text_emb.t()) / self.temperature
-
-        loss_contrastive = F.cross_entropy(logits, labels) if labels is not None else torch.tensor(0.0)
-
-        gt_patches = self._patchify(x_norm, self.backbone.patch_len, self.backbone.stride)
-        min_len = min(rec_patches.shape[1], gt_patches.shape[1])
-        loss_rec = F.mse_loss(rec_patches[:, :min_len], gt_patches[:, :min_len])
-
-        total_loss = loss_contrastive + self.lambda_rec * loss_rec
-        return total_loss, logits, loss_rec
-
-    def predict(self, x, candidate_descriptions):
+    @torch.no_grad()
+    def predict(self, x, candidate_descriptions, sampling_rates=None):
         self.eval()
-        with torch.no_grad():
-            signal_emb, _, _ = self.backbone.encode_signal(x)
-            signal_emb = F.normalize(signal_emb, p=2, dim=1)
-            text_emb = self.backbone.get_text_embedding(candidate_descriptions)
-            text_emb = F.normalize(text_emb, p=2, dim=1)
-            similarity = torch.matmul(signal_emb, text_emb.t())
-            predictions = torch.argmax(similarity, dim=1)
-        return predictions, similarity
+        signal, _, _ = self.backbone.encode_signal(x, sampling_rates, len(candidate_descriptions))
+        logits = self.scores(signal, candidate_descriptions)
+        return logits.argmax(
+            1
+        ), logits if self.variant == "no_semantic" else logits * self.temperature

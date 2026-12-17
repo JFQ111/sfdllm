@@ -9,3 +9,11 @@ datasets/cache/
 *.ckpt
 
 .DS_Store
+.ruff_cache/
+.pytest_cache/
+datasets/*
+!datasets/README.md
+*.safetensors
+*.mat
+*.npy
+*.npz

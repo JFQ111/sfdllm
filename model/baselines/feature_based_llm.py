@@ -1,12 +1,13 @@
-import torch
-import torch.nn as nn
-import numpy as np
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-from peft import LoraConfig, get_peft_model, TaskType
-from scipy import signal
-import json
 import re
 from typing import List, Optional
+
+import numpy as np
+import torch
+import torch.nn as nn
+from peft import LoraConfig, TaskType, get_peft_model
+from scipy import signal
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
 
 def extract_class_names(dataset) -> Optional[List[str]]:
     candidates: List[List[str]] = []
@@ -56,7 +57,7 @@ class FeatureExtractor:
     def extract_time_domain_features(self, x):
         """提取时域特征"""
         features = {}
-        N = len(x)
+        len(x)
 
         # p1: Mean value
         features['mean_value'] = np.mean(x)
@@ -386,7 +387,7 @@ class FeatureBasedLLM(nn.Module):
         )
         return prompt
 
-    def forward(self, x, labels=None):
+    def forward(self, x, labels=None, rates=None):
         """
         训练时的前向传播
         x: [batch_size, seq_len] 原始振动信号
@@ -399,6 +400,8 @@ class FeatureBasedLLM(nn.Module):
         device = x.device
         
         for i in range(len(x)):
+            if rates is not None:
+                self.set_sampling_rate(float(rates[i]))
             signal_data = x[i]
             y = labels[i].item() if labels is not None else None
             signal_data = signal_data.reshape(-1)
@@ -458,7 +461,7 @@ class FeatureBasedLLM(nn.Module):
             return None
 
     @torch.no_grad()
-    def generate_diagnosis(self, x):
+    def generate_diagnosis(self, x, rates=None):
         """
         推理/测试阶段
         x: [batch_size, seq_len]
@@ -468,6 +471,8 @@ class FeatureBasedLLM(nn.Module):
         predictions = []
         
         for i in range(len(x)):
+            if rates is not None:
+                self.set_sampling_rate(float(rates[i]))
             signal_data = x[i]
             signal_data = signal_data.reshape(-1)
             feats = self.feature_extractor.extract_all_features(signal_data)
@@ -478,11 +483,11 @@ class FeatureBasedLLM(nn.Module):
             # 生成文本
             outputs = self.model.generate(
                 **inputs, 
-                max_new_tokens=20, 
+                max_new_tokens=20, pad_token_id=self.tokenizer.pad_token_id,
                 do_sample=False # 确定性生成
             )
             
-            response = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
+            response = self.tokenizer.decode(outputs[0,inputs.input_ids.size(1):], skip_special_tokens=True)
             # 截取 Output 之后的部分
             if "Output:" in response:
                 response = response.split("Output:")[-1]
