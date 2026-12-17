@@ -10,7 +10,7 @@ from .cwru_dataset import CWRUBearingDataset
 from .jnu_dataset import JNUBearingDataset
 from .mfpt_dataset import MFPTBearingDataset
 from .pu_dataset import PUBearingDataset
-from .sca_dataset import SCAWindowDataset, paper_records
+from .sca_dataset import SCAWindowDataset, split_sca_records
 
 DATASET_CLASSES = {
     "CWRU": CWRUBearingDataset,
@@ -68,7 +68,7 @@ def create_dataloaders(args, cache_dir="./datasets/cache"):
         if ratio != 0.1:
             raise ValueError("SCA uses 120 of 1200 development records")
         datasets = [
-            SCAWindowDataset(r, max_cached_files=10) for r in paper_records(args.sca_root, seed)
+            SCAWindowDataset(r, max_cached_files=10) for r in split_sca_records(args.sca_root, seed)
         ]
     else:
         splits = [[], [], []]

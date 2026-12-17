@@ -11,7 +11,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
-from dataprovider.sca_dataset import SCAWindowDataset, paper_records
+from dataprovider.sca_dataset import SCAWindowDataset, split_sca_records
 from experiment import build_model, loaders, restore, seed_all, short_loader
 from model.anchors import descriptions
 from reconstruction_metrics import overlap_average, window_metrics
@@ -40,7 +40,7 @@ def states(model, a, batch):
 @torch.no_grad()
 def probe(model, a):
     # Fit a new linear readout by streamed ridge regression on adaptation records.
-    train, _, test = paper_records(a.sca_root, a.seed)
+    train, _, test = split_sca_records(a.sca_root, a.seed)
 
     def loader(records):
         data = DataLoader(SCAWindowDataset(records, max_cached_files=10), batch_size=a.batch_size)

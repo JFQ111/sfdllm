@@ -7,7 +7,7 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 class PatchEmbedding(nn.Module):
     """
-    论文中的Patching方法 - 严格按照论文实现
+    将信号窗口切分为 patch 并编码
     将时序数据转换为patch embedding
     """
     def __init__(self,patch_len, stride, d_model):
@@ -16,7 +16,7 @@ class PatchEmbedding(nn.Module):
         self.stride = stride
         self.d_model = d_model
         
-        # 论文中使用1D卷积进行value embedding
+        # 使用一维卷积编码 patch
         self.value_embedding = nn.Conv1d(
             in_channels=1, 
             out_channels=d_model,
@@ -43,7 +43,7 @@ class PatchEmbedding(nn.Module):
 
 class PositionalEmbedding(nn.Module):
     """
-    论文中的Position Embedding - 标准正弦位置编码
+    标准正弦位置编码
     """
     def __init__(self, d_model, max_len=10000):
         super(PositionalEmbedding, self).__init__()
@@ -68,7 +68,7 @@ class PositionalEmbedding(nn.Module):
 
 class DataBasedLLM(nn.Module):
     """
-    严格按照论文Figure 4实现的Data-based LLM模型
+    基于信号 patch 的分类模型
     """
     def __init__(self, configs):
         super(DataBasedLLM, self).__init__()
@@ -86,17 +86,17 @@ class DataBasedLLM(nn.Module):
         # 1. 初始化基础模型
         self._init_backbone_model()
         
-        # 2. 实例标准化 - 论文Figure 4中的Instance Norm
+        # 2. 实例标准化
         self.instance_norm = nn.InstanceNorm1d(1, affine=True)
         
-        # 3. Patch Embedding - 论文Figure 4中的Value embedding
+        # 3. Patch Embedding
         self.patch_embedding = PatchEmbedding(
             patch_len=configs.patch_len,
             stride=self.patch_stride,
             d_model=self.d_model
         )
         
-        # 4. Position Embedding - 论文Figure 4中的Position embedding
+        # 4. Position Embedding
         self.use_custom_pos = getattr(configs, "use_custom_pos", False)
         self.pos_embedding = (
             PositionalEmbedding(self.d_model, max_len=max(512, self.num_patches + 1))
@@ -104,10 +104,10 @@ class DataBasedLLM(nn.Module):
             else None
         )
         
-        # 5. 按论文方式冻结参数
-        self._freeze_layers_paper_way()
+        # 5. 设置骨干网络的可训练参数
+        self._configure_backbone_gradients()
         
-        # 6. 最终分类层 - 论文Figure 4中的Linear
+        # 6. 最终分类层
         self.final_layer_norm = nn.LayerNorm(self.d_model)
         self.classifier = nn.Linear(self.d_model, configs.num_classes)
         
@@ -141,12 +141,8 @@ class DataBasedLLM(nn.Module):
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
     
-    def _freeze_layers_paper_way(self):
-        """
-        严格按照论文3.2.3节的方式冻结参数：
-        "we froze the multi-head attention and FFN layers, and only trained 
-        the layer norm and position embedding layers"
-        """
+    def _configure_backbone_gradients(self):
+        """只训练骨干网络中的归一化层和位置嵌入。"""
         for name, param in self.backbone.named_parameters():
             if any(x in name for x in ['attn', 'mlp']):  # 冻结attention和MLP(FFN)
                 param.requires_grad = False
@@ -163,42 +159,36 @@ class DataBasedLLM(nn.Module):
         print(f"Backbone trainable ratio: {trainable_params/total_params*100:.2f}%")
     
     def forward(self, x):
-        """
-        严格按照论文Figure 4的流程：
-        Vibration signal -> Instance Norm -> Patching -> 
-        Value embedding + Position embedding -> Pretrained LLM -> 
-        Add & Layer Norm (×6) -> Layer Norm -> Linear
-        """
+        """对信号窗口编码并返回分类分数。"""
         # 确保输入格式正确
         if len(x.shape) == 3:
             x = x.squeeze(1)  # [batch_size, seq_len]
         
-        # 1. Instance Normalization - 论文Figure 4第一步
+        # 1. Instance Normalization
         x_norm = self.instance_norm(x.unsqueeze(1)).squeeze(1)
         
-        # 2. Patching - 论文Figure 4第二步
+        # 2. Patching
         patches = self.patch_embedding(x_norm)  # [batch_size, n_patches, d_model]
         
-        # 3. Position Embedding - 论文Figure 4第三步
+        # 3. Position Embedding
         if self.pos_embedding is not None:
             patches = self.pos_embedding(patches)
         
-        # 4. 通过GPT-2 - 论文Figure 4的Pretrained LLM部分
+        # 4. 通过GPT-2
         # GPT-2不需要attention mask，因为我们处理的是嵌入向量
         outputs = self.backbone(inputs_embeds=patches)
         hidden_states = outputs.last_hidden_state  # [batch_size, n_patches, d_model]
         
-        # 5. 按论文方式进行特征聚合 - 使用平均池化
-        # 论文中提到使用mean pooling
+        # 5. 使用平均池化聚合特征
         pooled_features = hidden_states.mean(dim=1)  # [batch_size, d_model]
         
-        # 6. Final Layer Norm - 论文Figure 4中的Layer Norm
+        # 6. Final Layer Norm
         pooled_features = self.final_layer_norm(pooled_features)
         
         # 7. Dropout
         pooled_features = self.dropout(pooled_features)
         
-        # 8. Final Linear Classification - 论文Figure 4中的Linear
+        # 8. Final Linear Classification
         logits = self.classifier(pooled_features)
         
         return logits

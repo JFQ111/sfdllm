@@ -1,4 +1,4 @@
-"""Appendix A text controls for the four bearing classes and the three-class PU subset."""
+"""Class descriptions for bearing fault diagnosis."""
 
 ANCHOR_MODES = (
     "expert",
@@ -9,10 +9,9 @@ ANCHOR_MODES = (
     "long_description",
 )
 PU_CLASSES = ("normal", "inner", "outer")
-APPENDIX_CLASSES = (*PU_CLASSES, "ball")
+BEARING_CLASSES = (*PU_CLASSES, "ball")
 HEADINGS = ("Normal bearing state", "Inner race fault", "Outer race fault", "Rolling element fault")
 
-# Wording and punctuation from the submitted manuscript, Appendix A.
 EXPERT = (
     "The inner raceway, outer raceway, and rolling elements have no localized bearing defect within the defined "
     "label set. Vibration mainly reflects normal rotation, rolling contact, and background excitation. A persistent "
@@ -66,7 +65,7 @@ ELABORATIONS = (
 
 def anchor_texts(mode, class_names):
     classes = tuple(class_names)
-    if classes not in (PU_CLASSES, APPENDIX_CLASSES):
+    if classes not in (PU_CLASSES, BEARING_CLASSES):
         raise ValueError("Expected normal/inner/outer, optionally followed by ball")
     count = len(classes)
     headings = [f"Fault diagnosis result: {name}." for name in HEADINGS[:count]]
@@ -86,7 +85,7 @@ def anchor_texts(mode, class_names):
 
 
 def descriptions(count, variant="full"):
-    classes = APPENDIX_CLASSES[:count]
+    classes = BEARING_CLASSES[:count]
     if variant == "simple":
         return [f"Class {c}" for c in "ABCD"[:count]]
     if variant in ("learnable", "no_semantic"):

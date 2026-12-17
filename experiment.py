@@ -17,7 +17,7 @@ from dataprovider.data_factory import labels_of
 from dataprovider.sca_dataset import SCAWindowDataset
 from metrics import aggregate, evaluate_scores
 from model import DANNModel, DataBasedLLM, FeatureBasedLLM, FEDformer, SemanticFaultAligner
-from model.anchors import APPENDIX_CLASSES, descriptions
+from model.anchors import BEARING_CLASSES, descriptions
 from options import domain_args
 
 
@@ -97,7 +97,7 @@ def forward(model, batch, a, classes, train=False):
             loss, scores, _ = model(x, text, y, rates)
             return loss, scores
         if a.method == "feature":
-            model.set_class_names(APPENDIX_CLASSES[:classes])
+            model.set_class_names(BEARING_CLASSES[:classes])
             if train:
                 return model(x, y, rates), None
             pred = model.generate_diagnosis(x, rates)
@@ -230,7 +230,7 @@ def run_method(a, source, target, out):
     a.target_classes = int(max(labels_of(target[0].dataset))) + 1 if target else a.num_classes
     if a.target_classes > a.num_classes:
         raise ValueError("Target outside source label set")
-    a.class_names = list(APPENDIX_CLASSES[: a.num_classes])
+    a.class_names = list(BEARING_CLASSES[: a.num_classes])
     out.mkdir(parents=True, exist_ok=False)
     (out / "config.json").write_text(json.dumps(vars(a), indent=2))
     for name, group in (("source", source), ("target", target)):

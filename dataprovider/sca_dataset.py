@@ -515,7 +515,7 @@ class SCAWindowDataset(Dataset):
         }
 
 
-def paper_records(root, seed):
+def split_sca_records(root, seed):
     pool = select_sca_records(
         discover_sca_records(root, test_cases_only=True),
         cases=range(1, 11),

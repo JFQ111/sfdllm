@@ -105,7 +105,7 @@ class DataTests(unittest.TestCase):
 
 
 class ModelTests(unittest.TestCase):
-    def test_table_two(self):
+    def test_signal_statistics(self):
         x = np.array([1.0, -2.0, 3.0, 4.0, -1.0, 5.0])
         s = np.abs(np.fft.rfft(x))
         f = np.fft.rfftfreq(len(x), 1 / 12000)
@@ -132,7 +132,7 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(feats).all())
         self.assertNotIn("Rolling Element Fault", prompts(batch, 12000, 3)[0])
 
-    def test_appendices(self):
+    def test_anchor_descriptions(self):
         text = descriptions(4)
         self.assertEqual(descriptions(3), text[:3])
         self.assertIn("BPFO", descriptions(3, "swapped_mechanisms")[1])

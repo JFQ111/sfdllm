@@ -47,7 +47,6 @@ def extract_sampling_rate(dataset) -> Optional[float]:
 
 class FeatureExtractor:
     """
-    基于论文Table 1的特征提取器
     提取12个时域特征和12个频域特征
     """
 
@@ -179,7 +178,7 @@ class FeatureExtractor:
 class FeatureBasedLLM(nn.Module):
     """
     基于特征的 LLM 轴承故障诊断模型 - 生成式版本 (Generative SFT)
-    完全复现论文 Figure 2 和 Section 3.1.2 的 Prompt Engineering 和 SFT 方法
+    根据统计特征构建提示词并对语言模型进行监督微调
     """
     def __init__(self, configs):
         super(FeatureBasedLLM, self).__init__()
@@ -193,7 +192,7 @@ class FeatureBasedLLM(nn.Module):
         # 1. 初始化 LLM 模型 (Causal LM)
         self._init_llm_model()
 
-        # 2. 配置 LoRA (Section 3.1.2: "Fine-tuning methods based on LoRA... were employed") [cite: 28, 241]
+        # 2. 配置 LoRA
         self._setup_lora()
 
     def _init_class_names(self):
@@ -299,7 +298,6 @@ class FeatureBasedLLM(nn.Module):
         print(f"Loading Causal LM: {self.configs.model_name}...")
         
         # 统一使用 AutoModelForCausalLM，不再使用 BertModel (因为是生成任务)
-        # 论文使用的是 ChatGLM2-6B [cite: 476]
         model_path = getattr(self.configs, "model_path", None) or "../weights_of_models/qwen2.5_0.5b"
         
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -312,7 +310,7 @@ class FeatureBasedLLM(nn.Module):
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
             
-        # 量化配置 (QLoRA) [cite: 241]
+        # 量化配置 (QLoRA)
         bnb_config = None
         if getattr(self.configs, 'quantize', False):
             bnb_config = BitsAndBytesConfig(
@@ -360,11 +358,11 @@ class FeatureBasedLLM(nn.Module):
 
     def build_prompt_input(self, features_dict):
         """
-        构建 Input 部分的文本，参考论文 Figure 2 [cite: 246, 247]
+        构建输入文本
         """
         # 构建特征描述文本
         desc_list = []
-        # 按论文 Table 1 顺序或字典顺序遍历特征
+        # 按字典顺序遍历特征
         for k, v in features_dict.items():
             readable_key = k.replace('_', ' ')
             desc_list.append(f"The {readable_key} is {v:.4f}")
@@ -375,7 +373,6 @@ class FeatureBasedLLM(nn.Module):
             label_hint = f"Candidate labels: {', '.join(self.class_names)}.\n"
 
         # 构造符合 ChatGLM 或通用 LLM 的 Prompt
-        # 论文 Figure 2 格式:
         # "instruction": ...
         # "input": "The time-domain mean... The frequency-domain mean..."
         # "output": ...

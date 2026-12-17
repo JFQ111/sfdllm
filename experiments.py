@@ -1,4 +1,4 @@
-"""Explicit task lists from Tables 6–12 and Figures 10–14."""
+"""Build command-line arguments for each training task."""
 
 import argparse
 import os

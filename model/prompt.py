@@ -1,4 +1,4 @@
-"""Table 2 features, in manuscript order. Inputs are [batch, samples]."""
+"""Compute prompt statistics from vibration windows shaped [batch, samples]."""
 
 import torch
 
